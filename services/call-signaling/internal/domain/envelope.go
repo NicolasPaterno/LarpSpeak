@@ -19,6 +19,11 @@ type Envelope struct {
 }
 
 func NewEnvelope(typ, correlationID string, payload any) (Envelope, error) {
+	return NewEnvelopeV(typ, correlationID, 1, payload)
+}
+
+// NewEnvelopeV builds an envelope with an explicit schema version.
+func NewEnvelopeV(typ, correlationID string, version int, payload any) (Envelope, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return Envelope{}, err
@@ -27,7 +32,7 @@ func NewEnvelope(typ, correlationID string, payload any) (Envelope, error) {
 		MessageID:     uuid.New().String(),
 		CorrelationID: correlationID,
 		Type:          typ,
-		Version:       1,
+		Version:       version,
 		OccurredAt:    time.Now().UTC(),
 		Payload:       raw,
 	}, nil

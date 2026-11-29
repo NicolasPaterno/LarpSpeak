@@ -24,6 +24,8 @@ type Config struct {
 	AccessTTL       time.Duration
 	RefreshTTL      time.Duration
 	CookieSecure    bool
+	// ParticipantJoinedVersion is the ParticipantJoined schema version emitted (1 or 2).
+	ParticipantJoinedVersion int
 }
 
 // Load reads the service configuration from environment variables.
@@ -62,6 +64,9 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("RELAY_TIMEOUT_MS must be a positive integer")
 	}
 	c.RelayTimeout = time.Duration(ms) * time.Millisecond
+	if c.ParticipantJoinedVersion, err = strconv.Atoi(envOr("PARTICIPANT_JOINED_VERSION", "2")); err != nil || c.ParticipantJoinedVersion < 1 || c.ParticipantJoinedVersion > 2 {
+		return c, fmt.Errorf("PARTICIPANT_JOINED_VERSION must be 1 or 2")
+	}
 	if c.AccessTTL, err = seconds("ACCESS_TOKEN_TTL_S", "300"); err != nil {
 		return c, err
 	}

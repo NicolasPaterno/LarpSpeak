@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/larpspeak/call-signaling/internal/adapter/dynamo"
 	"github.com/larpspeak/call-signaling/internal/adapter/httpapi"
@@ -29,6 +30,7 @@ import (
 	"github.com/larpspeak/call-signaling/internal/adapter/relayhttp"
 	"github.com/larpspeak/call-signaling/internal/adapter/secrets"
 	"github.com/larpspeak/call-signaling/internal/adapter/sse"
+	"github.com/larpspeak/call-signaling/internal/adapter/telemetry"
 	"github.com/larpspeak/call-signaling/internal/app"
 	"github.com/larpspeak/call-signaling/internal/config"
 	"github.com/larpspeak/call-signaling/internal/domain"
@@ -43,6 +45,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	shutdownTracing := telemetry.Setup(ctx, log)
+	defer func() { _ = shutdownTracing(context.Background()) }() // flush spans on exit
 
 	// Endpoint and credentials come from AWS_ENDPOINT_URL / AWS_* env vars.
 	// The client timeout (> 10s SQS long poll) turns a frozen broker into errors we log and retry (R6).
@@ -78,7 +82,8 @@ func main() {
 	mux := http.NewServeMux()
 	(&httpapi.Handler{Svc: svc, Auth: auth, SSE: h.Serve, CookieSecure: cfg.CookieSecure}).Register(mux)
 
-	srv := &http.Server{Addr: ":" + cfg.Port, Handler: mux}
+	srv := &http.Server{Addr: ":" + cfg.Port, Handler: otelhttp.NewHandler(mux, "call-signaling",
+		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/health" }))} // health polls are not traces
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
 	log.Info("listening", "addr", srv.Addr, "maxParticipants", cfg.MaxParticipants, "relayTimeout", cfg.RelayTimeout.String())
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

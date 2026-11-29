@@ -14,6 +14,12 @@ public interface IAuditStore
 
     Task<CallTrail?> GetTrailAsync(string callId, CancellationToken ct);
 
-    /// <summary>Most recently updated calls first (summaries only).</summary>
+    /// <summary>
+    /// CQRS projector: re-folds the call's whole trail into the read model. Idempotent and order
+    /// independent: a projection only replaces one built from fewer events.
+    /// </summary>
+    Task ProjectAsync(string callId, CancellationToken ct);
+
+    /// <summary>Most recently updated calls first, read from the read model only (summaries, no events).</summary>
     Task<IReadOnlyList<CallTrail>> ListRecentAsync(int limit, CancellationToken ct);
 }

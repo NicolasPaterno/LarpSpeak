@@ -21,21 +21,33 @@ public sealed class MessageProcessor(IAuditStore store, TimeProvider clock, ILog
             log.LogError("poison message left for DLQ: {Error}", error);
             return Outcome.Poison;
         }
+        Outcome outcome;
         try
         {
             await store.RecordAsync(AuditEvent.From(env, clock.GetUtcNow()), ct);
             log.LogInformation("audit recorded messageId={MessageId} correlationId={CorrelationId} type={Type}", env.MessageId, env.CorrelationId, env.Type);
-            return Outcome.Recorded;
+            outcome = Outcome.Recorded;
         }
         catch (DuplicateMessageException)
         {
             log.LogInformation("duplicate ignored messageId={MessageId} correlationId={CorrelationId} type={Type}", env.MessageId, env.CorrelationId, env.Type);
-            return Outcome.Duplicate;
+            outcome = Outcome.Duplicate;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             log.LogWarning(ex, "handling failed, will be redelivered messageId={MessageId} correlationId={CorrelationId}", env.MessageId, env.CorrelationId);
             return Outcome.Failed;
         }
+        // Project on Duplicate too: a crash after the write but before the projection heals on redelivery.
+        try
+        {
+            await store.ProjectAsync(env.CorrelationId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "projection failed, will be redelivered messageId={MessageId} correlationId={CorrelationId}", env.MessageId, env.CorrelationId);
+            return Outcome.Failed;
+        }
+        return outcome;
     }
 }

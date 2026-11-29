@@ -108,7 +108,25 @@ curl -s -H "$T" localhost:8083/audit/calls/<callId>/audio | jq                 #
 curl -H "$T" localhost:8083/audit/calls/<callId>/audio/<userId> -o <userId>.ogg
 ```
 
-## 5. Se algo der errado
+## 5. Consultas durante a demo
+
+Só leem: dá para rodar a qualquer momento, com a chamada em andamento ou depois.
+
+| Comando | Mostra |
+|---|---|
+| `make call_state [CALL=<callId>]` | a chamada em todos os serviços: `signaling-calls`, `relay-sessions`, trilha do audit-vault, trechos no S3, outbox pendente |
+| `make queues` / `make queues W=1` | cada fila SQS e sua DLQ: `visible` (esperando consumidor) e `inflight` (recebida, ainda não apagada) |
+| `make dlq [Q=audio-chunks]` | mensagens envenenadas nas DLQs, com quantas vezes foram recebidas |
+| `make queue_logs [GREP=<callId>]` | logs de fila dos últimos 10 min, em ordem de hora: `published`, `relay allocated`, `call active`, `audit recorded`, `audio stored`, `duplicate ignored`, `poison` |
+| `make queue_logs F=1` | os mesmos logs ao vivo (Ctrl-C para sair) |
+| `make tables` | quantos itens tem cada tabela DynamoDB |
+| `make tables TABLE=relay-nodes` | itens de uma tabela (pods do relay, batimentos, líder) |
+| `make tables TABLE=signaling-calls PK=<callId>` | um item (em `audit-records` a chave é `call#<callId>`) |
+
+Bom para mostrar junto com a Prova 1: deixe `make queue_logs F=1` num terminal e `make queues W=1` em outro, e rode
+`make kill_relay` num terceiro.
+
+## 6. Se algo der errado
 
 | Sintoma | Causa provável | O que fazer |
 |---|---|---|

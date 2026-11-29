@@ -183,6 +183,28 @@ func TestReleaseDuplicate(t *testing.T) {
 	}
 }
 
+// TestParticipantJoinedV2 proves the unchanged consumer accepts the additive v2
+// schema: the extra fields are ignored and the version is not checked.
+func TestParticipantJoinedV2(t *testing.T) {
+	st := &fakeStore{}
+	r := newRelay(st)
+	r.track(domain.Session{CallID: "c1", Participants: []string{"ana"}})
+	e, err := domain.ParseEnvelope(`{"messageId":"m1","correlationId":"c1","type":"ParticipantJoined","version":2,` +
+		`"occurredAt":"2026-11-30T12:00:00Z","payload":{"callId":"c1","userId":"bob","joinedAt":"2026-11-30T12:00:00Z","capacity":10}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.OnCallEvent(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Member:ADD bob"}; !slices.Equal(st.ops, want) {
+		t.Fatalf("ops %v, want %v", st.ops, want)
+	}
+	if !r.live["c1"].participants["bob"] {
+		t.Fatal("v2 join not applied to the live session")
+	}
+}
+
 // silent returns a watch state where every node was last seen 4s ago with its current beat.
 func silent(nodes ...domain.Node) map[string]pingSeen {
 	seen := map[string]pingSeen{}

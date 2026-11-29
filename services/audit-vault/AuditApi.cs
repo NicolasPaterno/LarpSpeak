@@ -68,8 +68,7 @@ public static class AuditApi
 
     private static object View(CallTrail t) => new
     {
-        t.CallId, t.Status, t.Participants, t.Present, t.StartedAt, t.EndedAt, t.DurationMs, t.Reason,
-        EventCount = t.Events.Count,
+        t.CallId, t.Status, t.Participants, t.Present, t.StartedAt, t.EndedAt, t.DurationMs, t.Reason, t.Capacity, t.EventCount,
         Events = t.Events.Select(e => new
         {
             e.MessageId, e.Type, e.Version, e.OccurredAt, e.ReceivedAt, e.Sha256, e.Verified,

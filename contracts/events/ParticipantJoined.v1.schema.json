@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://larpspeak.local/contracts/events/ParticipantJoined.v1.schema.json",
   "title": "ParticipantJoined v1",
-  "description": "Fact: a user took a seat in an active call. media-relay lets the user send audio; audit-vault records it. Channel: SNS call-events -> media-relay, audit-vault.",
+  "description": "Fact: a user took a seat in an active call. media-relay lets the user send audio; audit-vault records it. Channel: SNS call-events -> media-relay, audit-vault. Superseded by v2; v1 still accepted.",
   "allOf": [
     {
       "$ref": "../envelope.schema.json"

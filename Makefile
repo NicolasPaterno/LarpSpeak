@@ -19,7 +19,7 @@ TOKEN = curl -s -o /dev/null -XPOST $(SERVER)/auth/register -d '{"username":"$(M
 CLIENT_FLAGS = -server $(SERVER) -user $(ME) $(if $(MUTE),-mute) $(if $(DEAFEN),-deafen) \
 	$(if $(NOMIC),-nomic) $(if $(LOSS),-loss $(LOSS)) $(if $(RELAY),-relay $(RELAY))
 
-.PHONY: help build start stop clean certs logs ps call join listen invite leave status mute deafen test test_audit recording kill_relay
+.PHONY: help build start stop clean certs logs ps call join listen invite leave status mute deafen test test_audit recording kill_relay queues dlq queue_logs tables call_state autoscale bonus-versioning bonus-cqrs bonus-tracing bonus-autoscale bonus-iac bonus-all
 
 help: ## lista os comandos
 	@grep -E '^[a-z_%0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-14s %s\n", $$1, $$2}'
@@ -99,6 +99,47 @@ recording: ## prova que a gravação está cifrada no S3 e abre o áudio de cada
 
 kill_relay: ## derruba o pod do relay que hospeda a chamada e mostra o failover: [CALL=<callId>]
 	@scripts/demo/kill-call-relay.sh $(CALL)
+
+# --- consultas (só leem; servem durante a demo) ---
+
+queues: ## filas SQS e DLQs: visíveis / em processamento [W=1 atualiza a cada 2 s]
+	@scripts/demo/queues.sh $(if $(W),-w)
+
+dlq: ## mensagens envenenadas nas DLQs [Q=audio-chunks]
+	@scripts/demo/dlq.sh $(Q)
+
+queue_logs: ## logs de fila de todos os serviços (publicado, consumido, duplicata, poison) [F=1 ao vivo] [GREP=<callId|regex>]
+	@scripts/demo/queue-logs.sh $(if $(F),-f) $(GREP)
+
+tables: ## tabelas DynamoDB: contagem; [TABLE=relay-sessions] itens; [TABLE=... PK=...] um item
+	@scripts/demo/tables.sh $(TABLE) $(PK)
+
+call_state: ## uma chamada em todos os serviços (tabelas, auditoria, S3, outbox) [CALL=<callId>]
+	@scripts/demo/call-state.sh $(CALL)
+
+# --- bônus (cada um prova um item extra do enunciado) ---
+
+autoscale: ## liga o autoescalador do audit-vault (escala pelo tamanho da fila)
+	docker compose --profile autoscale up -d --build autoscaler
+
+bonus-versioning: ## B1: ParticipantJoined v1 e v2 convivendo
+	@scripts/demo/bonus-versioning.sh
+
+bonus-cqrs: ## B2: consultas pelo modelo de leitura audit-call-view
+	@scripts/demo/bonus-cqrs.sh
+
+bonus-tracing: ## B5: um trace OpenTelemetry atravessando os 3 serviços (Jaeger)
+	@scripts/demo/bonus-tracing.sh
+
+bonus-autoscale: ## B3: inunda a fila e mostra o audit-vault escalando e voltando
+	@scripts/demo/bonus-autoscale.sh
+
+bonus-iac: ## B4: recria o ambiente do zero com Terraform (faz down -v)
+	@scripts/demo/bonus-iac.sh
+
+bonus-all: ## todos os bônus em sequência (o de IaC por último, porque recria tudo)
+	@failed=; for s in versioning cqrs tracing autoscale iac; do scripts/demo/bonus-$$s.sh || failed="$$failed $$s"; done; \
+	if [ -n "$$failed" ]; then echo "FAIL:$$failed"; exit 1; else echo "PASS: todos os bônus"; fi
 
 # --- testes ---
 

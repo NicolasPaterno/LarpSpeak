@@ -26,6 +26,7 @@ import (
 	"github.com/larpspeak/media-relay/internal/adapter/httpapi"
 	"github.com/larpspeak/media-relay/internal/adapter/messaging"
 	"github.com/larpspeak/media-relay/internal/adapter/pubkey"
+	"github.com/larpspeak/media-relay/internal/adapter/telemetry"
 	"github.com/larpspeak/media-relay/internal/adapter/udp"
 	"github.com/larpspeak/media-relay/internal/adapter/webrtc"
 	"github.com/larpspeak/media-relay/internal/app"
@@ -42,6 +43,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	shutdownTracing := telemetry.Setup(ctx, log)
+	defer func() { _ = shutdownTracing(context.Background()) }() // flush spans on exit
 
 	// The client timeout (> 10s SQS long poll) turns a frozen broker into errors we log and retry (R6).
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithHTTPClient(&http.Client{Timeout: 15 * time.Second}),

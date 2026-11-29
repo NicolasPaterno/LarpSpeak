@@ -22,6 +22,7 @@ type fakeStore struct {
 	ops   []string // "Method:Type,Type"
 	errs  map[string]error
 	seen  map[string]bool // processed msgIDs
+	sent  []domain.Outgoing
 }
 
 func newFake(calls ...domain.Call) *fakeStore {
@@ -40,6 +41,7 @@ func (f *fakeStore) write(method, msgID string, out ...domain.Outgoing) error {
 	for _, o := range out {
 		types = append(types, o.Envelope.Type)
 	}
+	f.sent = append(f.sent, out...)
 	f.ops = append(f.ops, method+":"+strings.Join(types, ","))
 	if msgID != "" && f.seen[msgID] {
 		return domain.ErrDuplicate
@@ -254,6 +256,29 @@ func TestJoinLostLastSeat(t *testing.T) {
 	_, err := sg.Join(context.Background(), "c1", "bob")
 	if !errors.Is(err, domain.ErrRoomFull) {
 		t.Fatalf("got %v, want ErrRoomFull", err)
+	}
+}
+
+func TestJoinEventVersions(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		cfg, version int
+		payload      string
+	}{
+		{0, 2, `{"callId":"c1","capacity":3,"joinedAt":"2026-11-30T12:00:00Z","userId":"bob"}`}, // default
+		{2, 2, `{"callId":"c1","capacity":3,"joinedAt":"2026-11-30T12:00:00Z","userId":"bob"}`},
+		{1, 1, `{"callId":"c1","userId":"bob"}`},
+	} {
+		st := newFake(active("ana"))
+		sg, _ := newService(st)
+		sg.Cfg.ParticipantJoinedVersion, sg.NowFn = tc.cfg, func() time.Time { return now }
+		if _, err := sg.Join(context.Background(), "c1", "bob"); err != nil {
+			t.Fatal(err)
+		}
+		e := st.sent[len(st.sent)-1].Envelope
+		if e.Type != "ParticipantJoined" || e.Version != tc.version || string(e.Payload) != tc.payload {
+			t.Fatalf("cfg %d: got %s v%d %s", tc.cfg, e.Type, e.Version, e.Payload)
+		}
 	}
 }
 

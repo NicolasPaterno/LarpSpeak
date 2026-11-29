@@ -508,7 +508,7 @@ public class AudioConfigTests
     public void Recording_is_off_without_the_queue_and_needs_bucket_and_secret_with_it()
     {
         Func<string, string?> basic(params (string, string)[] extra) => k =>
-            new Dictionary<string, string> { ["CALL_EVENTS_QUEUE"] = "q", ["AUDIT_TABLE"] = "a", ["PROCESSED_TABLE"] = "p", ["AUDIT_API_TOKEN"] = "t" }
+            new Dictionary<string, string> { ["CALL_EVENTS_QUEUE"] = "q", ["AUDIT_TABLE"] = "a", ["PROCESSED_TABLE"] = "p", ["AUDIT_VIEW_TABLE"] = "v", ["AUDIT_API_TOKEN"] = "t" }
                 .Concat(extra.Select(e => KeyValuePair.Create(e.Item1, e.Item2))).ToDictionary().GetValueOrDefault(k);
 
         Assert.False(VaultConfig.Load(basic()).AudioEnabled);

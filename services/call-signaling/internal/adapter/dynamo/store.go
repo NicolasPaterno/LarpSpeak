@@ -152,7 +152,7 @@ func (s *Store) Create(ctx context.Context, c domain.Call, out domain.Outgoing) 
 	if err != nil {
 		return err
 	}
-	failed, err := s.commit(ctx, "", put, s.outbox(out), s.claimUser(c.CallerID, c.ID))
+	failed, err := s.commit(ctx, "", put, s.outbox(ctx, out), s.claimUser(c.CallerID, c.ID))
 	if failed(2) {
 		return domain.ErrStateChanged // the creator joined another call at the same moment
 	}
@@ -180,7 +180,7 @@ func (s *Store) Fail(ctx context.Context, msgID, id, reason string, out domain.O
 
 // Join takes a seat (R2), emits ParticipantJoined and claims the user.
 func (s *Store) Join(ctx context.Context, id, user string, out domain.Outgoing) error {
-	failed, err := s.commit(ctx, "", s.join(id, user), s.outbox(out), s.claimUser(user, id))
+	failed, err := s.commit(ctx, "", s.join(id, user), s.outbox(ctx, out), s.claimUser(user, id))
 	if failed(0) {
 		return domain.ErrSeatLost // lost a race for the last seat (or the call just ended)
 	}
@@ -194,7 +194,7 @@ func (s *Store) Join(ctx context.Context, id, user string, out domain.Outgoing) 
 func (s *Store) Leave(ctx context.Context, msgID string, c *domain.Call, user string, last bool, now int64, out ...domain.Outgoing) error {
 	items := []types.TransactWriteItem{s.leave(c.ID, user, c.Taken, last, now), s.releaseUser(user, c.ID)}
 	for _, o := range out {
-		items = append(items, s.outbox(o))
+		items = append(items, s.outbox(ctx, o))
 	}
 	failed, err := s.commit(ctx, msgID, items...)
 	if failed(0) {
@@ -240,7 +240,7 @@ func (s *Store) SetState(ctx context.Context, id, user string, muted, deafened b
 func (s *Store) Ack(ctx context.Context, msgID string, out ...domain.Outgoing) error {
 	var items []types.TransactWriteItem
 	for _, o := range out {
-		items = append(items, s.outbox(o))
+		items = append(items, s.outbox(ctx, o))
 	}
 	_, err := s.commit(ctx, msgID, items...)
 	return err
@@ -255,7 +255,7 @@ func (s *Store) PendingOutbox(ctx context.Context) ([]messaging.Row, error) {
 	}
 	rows := make([]messaging.Row, len(items))
 	for i, item := range items {
-		rows[i] = messaging.Row{ID: attr(item, "pk"), Dest: attr(item, "dest"), Body: attr(item, "body")}
+		rows[i] = messaging.Row{ID: attr(item, "pk"), Dest: attr(item, "dest"), Body: attr(item, "body"), TraceParent: attr(item, "traceparent")}
 	}
 	return rows, nil
 }
@@ -342,15 +342,17 @@ func (s *Store) markProcessed(messageID string) types.TransactWriteItem {
 }
 
 // outbox builds the outbox row. The envelope was built by us, so marshalling cannot fail.
-func (s *Store) outbox(o domain.Outgoing) types.TransactWriteItem {
+// The traceparent of ctx (when traced) lets the relay continue the caller's trace.
+func (s *Store) outbox(ctx context.Context, o domain.Outgoing) types.TransactWriteItem {
 	body, _ := json.Marshal(o.Envelope)
 	e := o.Envelope
-	return types.TransactWriteItem{Put: &types.Put{
-		TableName: &s.Cfg.OutboxTable,
-		Item: map[string]types.AttributeValue{
-			"pk": str(e.MessageID), "dest": str(o.Dest), "body": str(string(body)), "createdAt": num(e.OccurredAt.UnixMilli()),
-		},
-	}}
+	item := map[string]types.AttributeValue{
+		"pk": str(e.MessageID), "dest": str(o.Dest), "body": str(string(body)), "createdAt": num(e.OccurredAt.UnixMilli()),
+	}
+	if tp := messaging.TraceParent(ctx); tp != "" {
+		item["traceparent"] = str(tp)
+	}
+	return types.TransactWriteItem{Put: &types.Put{TableName: &s.Cfg.OutboxTable, Item: item}}
 }
 
 // transition moves a call from one status to another, failing with
@@ -371,7 +373,7 @@ func (s *Store) transition(ctx context.Context, msgID, id, from, to string, fiel
 		ExpressionAttributeValues: vals,
 	}}}
 	for _, o := range out {
-		items = append(items, s.outbox(o))
+		items = append(items, s.outbox(ctx, o))
 	}
 	failed, err := s.commit(ctx, msgID, items...)
 	if failed(0) {

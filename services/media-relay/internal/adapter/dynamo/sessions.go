@@ -79,14 +79,14 @@ func (s *Store) Allocate(ctx context.Context, msgID string, ss domain.Session, o
 	put := types.TransactWriteItem{Put: &types.Put{
 		TableName: &s.Cfg.SessionsTable, Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)"),
 	}}
-	return s.commit(ctx, s.markProcessed(msgID), put, s.outbox(out))
+	return s.commit(ctx, s.markProcessed(msgID), put, s.outbox(ctx, out))
 }
 
 // Ack: [dedupe, outbox...].
 func (s *Store) Ack(ctx context.Context, msgID string, out ...domain.Outgoing) error {
 	items := []types.TransactWriteItem{s.markProcessed(msgID)}
 	for _, o := range out {
-		items = append(items, s.outbox(o))
+		items = append(items, s.outbox(ctx, o))
 	}
 	return s.commit(ctx, items...)
 }
@@ -119,7 +119,7 @@ func (s *Store) Member(ctx context.Context, msgID, callID, op, user string) erro
 
 // Emit writes one outbox message on its own.
 func (s *Store) Emit(ctx context.Context, out domain.Outgoing) error {
-	return s.commit(ctx, s.outbox(out))
+	return s.commit(ctx, s.outbox(ctx, out))
 }
 
 // --- outbox rows, read by the messaging relay ---
@@ -131,7 +131,7 @@ func (s *Store) PendingOutbox(ctx context.Context) ([]messaging.Row, error) {
 	}
 	rows := make([]messaging.Row, len(items))
 	for i, item := range items {
-		rows[i] = messaging.Row{ID: attr(item, "pk"), Dest: attr(item, "dest"), Body: attr(item, "body")}
+		rows[i] = messaging.Row{ID: attr(item, "pk"), Dest: attr(item, "dest"), Body: attr(item, "body"), TraceParent: attr(item, "traceparent")}
 	}
 	return rows, nil
 }
@@ -160,15 +160,17 @@ func (s *Store) markProcessed(messageID string) types.TransactWriteItem {
 }
 
 // outbox builds the outbox row. The envelope was built by us, so marshalling cannot fail.
-func (s *Store) outbox(o domain.Outgoing) types.TransactWriteItem {
+// The traceparent of ctx (when traced) lets the relay continue the caller's trace.
+func (s *Store) outbox(ctx context.Context, o domain.Outgoing) types.TransactWriteItem {
 	body, _ := json.Marshal(o.Envelope)
 	e := o.Envelope
-	return types.TransactWriteItem{Put: &types.Put{
-		TableName: &s.Cfg.OutboxTable,
-		Item: map[string]types.AttributeValue{
-			"pk": str(e.MessageID), "dest": str(o.Dest), "body": str(string(body)), "createdAt": num(e.OccurredAt.UnixMilli()),
-		},
-	}}
+	item := map[string]types.AttributeValue{
+		"pk": str(e.MessageID), "dest": str(o.Dest), "body": str(string(body)), "createdAt": num(e.OccurredAt.UnixMilli()),
+	}
+	if tp := messaging.TraceParent(ctx); tp != "" {
+		item["traceparent"] = str(tp)
+	}
+	return types.TransactWriteItem{Put: &types.Put{TableName: &s.Cfg.OutboxTable, Item: item}}
 }
 
 // commit runs one transaction. Item 0 failing => ErrDuplicate (when dedupe is item 0),
