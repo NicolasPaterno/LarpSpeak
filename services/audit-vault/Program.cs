@@ -7,6 +7,7 @@ using Amazon.S3;
 using Amazon.SecretsManager;
 using Amazon.SQS;
 using AuditVault;
+using OpenTelemetry.Trace;
 
 VaultConfig cfg;
 try { cfg = VaultConfig.Load(Environment.GetEnvironmentVariable); }
@@ -34,6 +35,10 @@ T Aws<T>(T c) where T : ClientConfig
     c.MaxErrorRetry = 0;
     return c;
 }
+// Tracing is best-effort and off unless an OTLP endpoint is set; service name and exporter read OTEL_* env vars.
+if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT")))
+    builder.Services.AddOpenTelemetry().WithTracing(t => t
+        .AddSource(QueueConsumer.Source.Name).AddAspNetCoreInstrumentation(o => o.Filter = c => c.Request.Path != "/health").AddOtlpExporter());
 builder.Services.AddSingleton(cfg);
 builder.Services.AddSingleton<IAmazonDynamoDB>(_ => new AmazonDynamoDBClient(Aws(new AmazonDynamoDBConfig())));
 builder.Services.AddSingleton<IAmazonSQS>(_ => new AmazonSQSClient(Aws(new AmazonSQSConfig())));

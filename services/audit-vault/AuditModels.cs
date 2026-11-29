@@ -45,6 +45,8 @@ public sealed record CallTrail(
     DateTimeOffset? EndedAt,
     long? DurationMs,
     string? Reason,
+    int? Capacity,
+    int EventCount,
     IReadOnlyList<AuditEvent> Events)
 {
     /// <summary>The state is rebuilt from the events on every read, so it does not depend on arrival order.</summary>
@@ -64,6 +66,7 @@ public sealed record CallTrail(
         DateTimeOffset? started = null, ended = null;
         long? duration = null;
         string? reason = null;
+        int? capacity = null;
 
         foreach (var e in ordered)
         {
@@ -79,6 +82,7 @@ public sealed record CallTrail(
                     break;
                 case "ParticipantJoined":
                     Add(Prop(p, "userId"));
+                    if (e.Version >= 2 && p.TryGetProperty("capacity", out var cap) && cap.ValueKind == JsonValueKind.Number && cap.TryGetInt32(out var n)) capacity = n;
                     break;
                 case "ParticipantLeft":
                 case "ParticipantTimedOut":
@@ -99,12 +103,12 @@ public sealed record CallTrail(
                     break;
             }
         }
-        return new CallTrail(callId, status, participants, present, started, ended, duration, reason, ordered);
+        return new CallTrail(callId, status, participants, present, started, ended, duration, reason, capacity, ordered.Count, ordered);
     }
 
     private static string? Prop(JsonElement o, string name) =>
         o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    /// <summary>The trail without its events, for listings.</summary>
+    /// <summary>The trail without its events, for listings and the read model (EventCount is kept).</summary>
     public CallTrail Summary() => this with { Events = [] };
 }

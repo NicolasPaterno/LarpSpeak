@@ -45,7 +45,7 @@ O código é o mesmo da AWS real: só muda `AWS_ENDPOINT_URL`.
 | F3 | Mensagem duplicada | Mesmo `messageId` produz um único efeito |
 | F4 | Mensagem venenosa | Não é apagada; após 5 recebimentos vai para a DLQ |
 | F6 | Broker fora do ar | Consumidor tenta de novo com backoff até 5 s e volta sozinho |
-| F8 | Várias réplicas | 2 réplicas por padrão (portas 8083-8084); a fila SQS divide as mensagens e a idempotência evita efeito duplicado. Acima de 2 réplicas, é preciso ampliar a faixa de portas no compose |
+| F8 | Várias réplicas | 2 réplicas por padrão (portas 8083-8084); a fila SQS divide as mensagens e a idempotência evita efeito duplicado. O autoscaler (`make autoscale`) sobe até 5 pela profundidade da fila |
 
 ## Decisões de arquitetura
 
@@ -188,7 +188,7 @@ O audit-vault roda um `QueueConsumer` por fila (`audit-vault-call-events` e, com
 registrados por `ConsumerRegistration.AddQueueConsumer<THandler>`, que usa
 `AddSingleton<IHostedService>` **de propósito**. Veja "Correção: consumidor de áudio que nunca rodava".
 
-O compose sobe 2 réplicas por padrão (`deploy.replicas: ${AUDIT_VAULT_REPLICAS:-2}`, portas `8083-8084:8080`).
+O compose sobe 2 réplicas por padrão (`deploy.replicas: ${AUDIT_VAULT_REPLICAS:-2}`, portas `8083-8084:8080`; o autoscaler amplia para `8083-8087` em `tools/autoscaler/ports.yml`).
 As duas consomem as duas filas como consumidores concorrentes.
 
 ### D12. Contrato `AudioChunk` igual ao código
@@ -224,7 +224,7 @@ IDs `[A-Za-z0-9_-]{1,64}` (incluindo `messageId`), `callId` igual ao `correlatio
 | `AUDIO_CHUNKS_QUEUE` | ambos | vazio = gravação desligada | Liga a gravação |
 | `AUDIO_BUCKET`, `AUDIO_KEY_SECRET` | audit-vault | obrigatórias com gravação | Destino e chave |
 | `AUDIT_API_TOKEN` | audit-vault | obrigatória (`larpspeak-audit-demo` no compose) | Token de `/audit/*`; sem ela o serviço não sobe |
-| `AUDIT_VAULT_REPLICAS` | compose | 2 | Réplicas do audit-vault (portas 8083-8084) |
+| `AUDIT_VAULT_REPLICAS` | compose | 2 | Réplicas do audit-vault (portas 8083-8084; até 5 com o autoscaler) |
 | `AUDIO_CHUNK_MS` | media-relay | 5000 (mínimo 1000) | Duração de cada trecho |
 
 ## Correção: consumidor de áudio que nunca rodava
@@ -257,7 +257,7 @@ um `OggS` válido, e o mesmo trecho copiado para outro usuário devolveu `record
   média, menos de ~20 bytes (96 KiB / 5000).
 - `verified` prova que o envelope guardado bate com o hash guardado. Quem tem escrita em `audit-records`
   pode alterar os dois juntos.
-- Com mais de 2 réplicas do audit-vault, a faixa de portas `8083-8084` do compose precisa ser ampliada.
+- Com mais de 2 réplicas fora do autoscaler, a faixa `8083-8084` do compose precisa ser ampliada; o autoscaler já usa `8083-8087` (até 5).
 - A chave AES é única e sem rotação; trocá-la torna as gravações antigas ilegíveis.
 - No MiniStack tudo fica em memória: derrubar o ambiente apaga trilhas, gravações e a chave.
 

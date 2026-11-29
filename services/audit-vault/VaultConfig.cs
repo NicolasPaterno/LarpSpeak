@@ -7,6 +7,7 @@ public sealed record VaultConfig(
     string CallEventsQueue,
     string AuditTable,
     string ProcessedTable,
+    string ViewTable,
     string ApiToken,
     string? AudioQueue = null,
     string? AudioBucket = null,
@@ -33,6 +34,7 @@ public sealed record VaultConfig(
             Need("CALL_EVENTS_QUEUE"),
             Need("AUDIT_TABLE"),
             Need("PROCESSED_TABLE"),
+            Need("AUDIT_VIEW_TABLE"),
             Need("AUDIT_API_TOKEN"), // fail closed: the audit API never runs without a token
             audioQueue,
             audioQueue is null ? null : Need("AUDIO_BUCKET"),

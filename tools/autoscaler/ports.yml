@@ -1,0 +1,5 @@
+# Used only by the autoscaler: replicas 1-2 keep 8083-8084 (the default compose range, which the demo
+# scripts rely on); replicas the autoscaler adds take the next free ports up to SCALE_MAX (5).
+services:
+  audit-vault:
+    ports: !override ["8083-8087:8080"]

@@ -127,5 +127,5 @@ func (s *Store) Move(ctx context.Context, leader string, term int64, old domain.
 			":alloc": str(domain.StateAllocated), ":dead": str(old.Owner),
 		},
 	}}
-	return s.commit(ctx, s.fence(leader, term), takeover, s.outbox(out))
+	return s.commit(ctx, s.fence(leader, term), takeover, s.outbox(ctx, out))
 }

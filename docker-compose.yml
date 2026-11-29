@@ -12,6 +12,9 @@ x-after-init: &after-init
       condition: service_completed_successfully
   restart: unless-stopped
 
+x-otel: &otel # traces go to Jaeger (bonus B5); unset the endpoint to turn tracing off
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
 services:
   ministack:
     image: ministackorg/ministack:1.5.40
@@ -36,7 +39,7 @@ services:
     build: ./services/call-signaling
     ports: ["8081:8080"]
     environment:
-      <<: *aws
+      <<: [*aws, *otel]
       SERVICE_NAME: call-signaling
       MAX_PARTICIPANTS: ${MAX_PARTICIPANTS:-10}
       RELAY_TIMEOUT_MS: ${RELAY_TIMEOUT_MS:-3000}
@@ -53,6 +56,8 @@ services:
       ACCESS_TOKEN_TTL_S: ${ACCESS_TOKEN_TTL_S:-300}
       REFRESH_TTL_S: ${REFRESH_TTL_S:-604800}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      PARTICIPANT_JOINED_VERSION: ${PARTICIPANT_JOINED_VERSION:-2} # 1 = old payload; consumers accept both
+      OTEL_SERVICE_NAME: call-signaling
 
   web:
     build: ./web
@@ -74,7 +79,7 @@ services:
     deploy:
       replicas: ${MEDIA_RELAY_REPLICAS:-2}
     environment:
-      <<: *aws
+      <<: [*aws, *otel]
       SERVICE_NAME: media-relay
       RELAY_LATENCY_MS: ${RELAY_LATENCY_MS:-200}
       RELAY_FAILURE_RATE: ${RELAY_FAILURE_RATE:-0.0}
@@ -91,15 +96,16 @@ services:
       PROCESSED_TABLE: relay-processed
       AUDIO_CHUNKS_QUEUE: audio-chunks # call recording (browser audio) -> audit-vault; unset = off
       AUDIO_CHUNK_MS: ${AUDIO_CHUNK_MS:-5000}
+      OTEL_SERVICE_NAME: media-relay
 
   audit-vault:
     <<: *after-init
     build: ./services/audit-vault
     deploy:
       replicas: ${AUDIT_VAULT_REPLICAS:-2} # competing consumers on both queues (R4, F8)
-    ports: ["8083-8084:8080"] # one host port per replica; widen the range when scaling above 2
+    ports: ["8083-8084:8080"] # one host port per replica; the autoscaler widens it to 8083-8087 (tools/autoscaler/ports.yml)
     environment:
-      <<: *aws
+      <<: [*aws, *otel]
       SERVICE_NAME: audit-vault
       CALL_EVENTS_QUEUE: audit-vault-call-events
       AUDIT_TABLE: audit-records
@@ -108,3 +114,46 @@ services:
       AUDIT_API_TOKEN: ${AUDIT_API_TOKEN:-larpspeak-audit-demo} # Bearer token for GET /audit/*; /health is open
       AUDIO_BUCKET: larpspeak-audio
       AUDIO_KEY_SECRET: larpspeak/audio-key
+      AUDIT_VIEW_TABLE: audit-call-view # CQRS read model for GET /audit/calls
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf # .NET defaults to gRPC :4317; Jaeger is reached over OTLP/HTTP like the Go services
+      OTEL_SERVICE_NAME: audit-vault
+
+  jaeger: # trace UI at http://localhost:16686 (B5); services do not depend on it
+    image: jaegertracing/jaeger:2.23.0
+    ports: ["16686:16686"]
+    restart: unless-stopped
+
+  infra-tf: # B4: Terraform alternative to infra-init. make bonus-iac
+    profiles: [iac]
+    build: ./infra/terraform
+    environment:
+      TF_VAR_endpoint: http://ministack:4566
+      TF_VAR_region: ${AWS_REGION:-us-east-1}
+      TF_VAR_access_key: ${AWS_ACCESS_KEY_ID:-test}
+      TF_VAR_secret_key: ${AWS_SECRET_ACCESS_KEY:-test}
+    command: ["apply", "-auto-approve", "-input=false", "-no-color", "-state=/tf/state/terraform.tfstate"]
+    volumes: ["tfstate:/tf/state"]
+    depends_on:
+      ministack:
+        condition: service_healthy
+
+  autoscaler: # B3: scales audit-vault by queue depth. make autoscale. Docker socket = root on the host: local demo only
+    profiles: [autoscale]
+    build: ./tools/autoscaler
+    environment:
+      <<: *aws
+      COMPOSE_PROJECT_NAME: larpspeak
+      SCALE_QUEUES: audit-vault-call-events audio-chunks
+      SCALE_INTERVAL_S: ${SCALE_INTERVAL_S:-5}
+      SCALE_TARGET_PER_REPLICA: ${SCALE_TARGET_PER_REPLICA:-50}
+      SCALE_MIN: ${SCALE_MIN:-2}
+      SCALE_MAX: ${SCALE_MAX:-5}
+      SCALE_DOWN_COOLDOWN_S: ${SCALE_DOWN_COOLDOWN_S:-60}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./:/project:ro
+    depends_on: [audit-vault]
+    restart: unless-stopped
+
+volumes:
+  tfstate:

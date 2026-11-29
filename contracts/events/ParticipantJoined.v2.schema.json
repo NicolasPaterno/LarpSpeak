@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://larpspeak.local/contracts/events/ParticipantJoined.v2.schema.json",
+  "title": "ParticipantJoined v2",
+  "description": "Fact: a user took a seat in an active call. Additive over v1 (same type, new fields joinedAt and capacity); consumers ignore unknown fields and accept both versions. Channel: SNS call-events -> media-relay, audit-vault.",
+  "allOf": [
+    {
+      "$ref": "../envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "ParticipantJoined"
+    },
+    "version": {
+      "const": 2
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "callId",
+        "userId",
+        "joinedAt",
+        "capacity"
+      ],
+      "properties": {
+        "callId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "capacity": {
+          "type": "integer",
+          "minimum": 2
+        }
+      }
+    }
+  }
+}

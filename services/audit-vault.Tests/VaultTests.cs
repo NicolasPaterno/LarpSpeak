@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AuditVault;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -64,6 +65,58 @@ public class ProcessorTests
         Assert.Equal(Outcome.Recorded, results[0]);
         Assert.All(results.Skip(1), r => Assert.Equal(Outcome.Duplicate, r));
         Assert.Single(store.Calls["c1"]);
+    }
+
+    [Fact] // CQRS: redelivery re-projects, but the view is built once from the same events
+    public async Task Duplicate_reprojects_without_changing_the_view()
+    {
+        var store = new FakeStore();
+        var p = T.Processor(store);
+        var body = T.Msg("dup", "ParticipantJoined", "c1", """{"callId":"c1","userId":"ana"}""");
+        for (var i = 0; i < 5; i++) await p.HandleAsync(body, default);
+        Assert.Equal(5, store.Projections);
+        var view = store.View["c1"];
+        Assert.Equal(1, view.EventCount);
+        Assert.Equal(["ana"], view.Participants);
+    }
+
+    [Fact] // CQRS: event stored but projection failed -> Failed (not deleted); the redelivery heals the view
+    public async Task Projection_failure_is_retryable_and_heals_on_redelivery()
+    {
+        var store = new FakeStore { FailProjectNext = 1 };
+        var p = T.Processor(store);
+        var body = T.Msg("m1", "CallStarted", "c1", """{"callId":"c1","participants":["ana"],"capacity":2}""");
+        Assert.Equal(Outcome.Failed, await p.HandleAsync(body, default));
+        Assert.Empty(store.View);
+        Assert.Equal(Outcome.Duplicate, await p.HandleAsync(body, default));
+        Assert.Equal(CallStatus.Active, store.View["c1"].Status);
+        Assert.Single(store.Calls["c1"]);
+    }
+
+    [Fact] // CQRS: out-of-order arrival still gives the view the fold of the full trail
+    public async Task View_matches_the_full_trail_when_events_arrive_out_of_order()
+    {
+        var store = new FakeStore();
+        var p = T.Processor(store);
+        await p.HandleAsync(T.Msg("3", "CallEnded", "c1", """{"callId":"c1","durationMs":9000,"reason":"everyone left"}""", "2026-11-22T10:00:09Z"), default);
+        await p.HandleAsync(T.Msg("2", "ParticipantJoined", "c1", """{"callId":"c1","userId":"bob","joinedAt":"2026-11-22T10:00:05Z","capacity":4}""", "2026-11-22T10:00:05Z", 2), default);
+        await p.HandleAsync(T.Msg("1", "CallStarted", "c1", """{"callId":"c1","participants":["ana"],"capacity":4}""", "2026-11-22T10:00:00Z"), default);
+        var full = (await store.GetTrailAsync("c1", default))!;
+        var view = store.View["c1"];
+        Assert.Equal(CallStatus.Ended, view.Status);
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(full.Summary()), System.Text.Json.JsonSerializer.Serialize(view));
+        Assert.Equal(3, view.EventCount);
+        Assert.Equal(4, view.Capacity);
+    }
+
+    [Fact] // CQRS: the list query is served by the read model, never by folding the trail
+    public async Task List_reads_the_view_not_the_trail()
+    {
+        var store = new FakeStore();
+        store.View["c9"] = new CallTrail("c9", CallStatus.Ended, ["ana"], [], null, null, 5, "everyone left", 2, 7, []);
+        var list = await store.ListRecentAsync(10, default);
+        Assert.Empty(store.Calls);
+        Assert.Equal(7, Assert.Single(list).EventCount);
     }
 
     [Fact] // F4
@@ -137,12 +190,50 @@ public class ConsumerTests
         Assert.Equal(["r2"], q.Deleted);
         Assert.Single(store.Calls["c1"]);
     }
+
+    [Fact] // B5: the traceparent attribute set by the Go producer becomes the consumer span's parent
+    public async Task Traceparent_attribute_is_the_activity_parent()
+    {
+        const string traceId = "4bf92f3577b34da6a3ce929d0e0e4736", parentId = "00f067aa0ba902b7";
+        var spans = new List<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "AuditVault",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = a => { lock (spans) spans.Add(a); },
+        };
+        ActivitySource.AddActivityListener(listener);
+        var body = T.Msg("m1", "CallStarted", "c1", "{}");
+        var q = new FakeQueue().Then(() => [new QueueMessage(body, "r1", $"00-{traceId}-{parentId}-01")]);
+        using var stop = new CancellationTokenSource();
+        q.StopWhenDrained = stop;
+        await Consumer(q, new FakeStore()).RunAsync(stop.Token);
+
+        var span = Assert.Single(spans, a => a.TraceId.ToHexString() == traceId);
+        Assert.Equal(parentId, span.ParentSpanId.ToHexString());
+        Assert.Equal("process test-queue", span.DisplayName);
+        Assert.Equal(ActivityKind.Consumer, span.Kind);
+        Assert.Equal("c1", span.GetTagItem("correlationId"));
+    }
 }
 
 public class TrailTests
 {
-    private static AuditEvent Ev(string id, string type, string payload, string at) =>
-        AuditEvent.From(Envelope.TryParse(T.Msg(id, type, "c1", payload, at), out var e, out _) ? e! : throw new Exception("bad"), DateTimeOffset.UnixEpoch);
+    private static AuditEvent Ev(string id, string type, string payload, string at, int version = 1) =>
+        AuditEvent.From(Envelope.TryParse(T.Msg(id, type, "c1", payload, at, version), out var e, out _) ? e! : throw new Exception("bad"), DateTimeOffset.UnixEpoch);
+
+    [Fact] // B1: v1 and v2 ParticipantJoined in one call; only v2 carries the capacity
+    public void Folds_participant_joined_v1_and_v2()
+    {
+        var t = CallTrail.Build("c1",
+        [
+            Ev("1", "ParticipantJoined", """{"callId":"c1","userId":"ana"}""", "2026-11-22T10:00:00Z"),
+            Ev("2", "ParticipantJoined", """{"callId":"c1","userId":"bob","joinedAt":"2026-11-22T10:00:01Z","capacity":10}""", "2026-11-22T10:00:01Z", 2),
+        ]);
+        Assert.Equal(["ana", "bob"], t.Participants);
+        Assert.Equal(10, t.Capacity);
+        Assert.Equal([1, 2], t.Events.Select(e => e.Version));
+    }
 
     [Fact]
     public void Builds_an_ended_call_regardless_of_arrival_order()
@@ -237,9 +328,11 @@ public class ApiTests
         Assert.Contains("AUDIT_API_TOKEN", ex.Message);
         // fail closed: everything else set, token missing -> startup fails
         var noToken = Assert.Throws<InvalidOperationException>(() =>
-            VaultConfig.Load(k => k switch { "CALL_EVENTS_QUEUE" => "q", "AUDIT_TABLE" => "a", "PROCESSED_TABLE" => "p", _ => null }));
+            VaultConfig.Load(k => k switch { "CALL_EVENTS_QUEUE" => "q", "AUDIT_TABLE" => "a", "PROCESSED_TABLE" => "p", "AUDIT_VIEW_TABLE" => "v", _ => null }));
         Assert.Equal("missing environment variables: AUDIT_API_TOKEN", noToken.Message);
-        var cfg = VaultConfig.Load(k => k switch { "CALL_EVENTS_QUEUE" => "q", "AUDIT_TABLE" => "a", "PROCESSED_TABLE" => "p", "AUDIT_API_TOKEN" => "t", _ => null });
+        Assert.Contains("AUDIT_VIEW_TABLE", ex.Message);
+        var cfg = VaultConfig.Load(k => k switch { "CALL_EVENTS_QUEUE" => "q", "AUDIT_TABLE" => "a", "PROCESSED_TABLE" => "p", "AUDIT_VIEW_TABLE" => "v", "AUDIT_API_TOKEN" => "t", _ => null });
+        Assert.Equal("v", cfg.ViewTable);
         Assert.Equal("us-east-1", cfg.Region);
         Assert.Equal("t", cfg.ApiToken);
     }

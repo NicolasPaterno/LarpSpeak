@@ -172,12 +172,13 @@ func (s *Service) compensate(ctx context.Context, c *domain.Call, reason, msgID 
 
 // Join puts a user into an active call if a seat is free (R2).
 func (s *Service) Join(ctx context.Context, id, user string) (*domain.Call, error) {
-	out, err := message(domain.DestTopic, "ParticipantJoined", id, map[string]string{"callId": id, "userId": user})
+	// Check the target first, so a full or finished call does not kick the user out of their current one.
+	target, err := s.canJoin(ctx, id, user)
 	if err != nil {
 		return nil, err
 	}
-	// Check the target first, so a full or finished call does not kick the user out of their current one.
-	if err := s.canJoin(ctx, id, user); err != nil {
+	out, err := s.joinedEvent(target, user)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.moveOut(ctx, user, id); err != nil {
@@ -185,7 +186,7 @@ func (s *Service) Join(ctx context.Context, id, user string) (*domain.Call, erro
 	}
 	err = s.St.Join(ctx, id, user, out)
 	if errors.Is(err, domain.ErrSeatLost) { // lost a race for the last seat (or the call just ended)
-		if err := s.canJoin(ctx, id, user); err != nil {
+		if _, err := s.canJoin(ctx, id, user); err != nil {
 			return nil, err
 		}
 		return nil, domain.ErrRoomFull
@@ -220,20 +221,33 @@ func (s *Service) makeGroup(ctx context.Context, c *domain.Call) {
 	s.Log.Info("call became group", "correlationId", c.ID)
 }
 
-// canJoin says whether user could join call id right now.
-func (s *Service) canJoin(ctx context.Context, id, user string) error {
+// joinedEvent builds ParticipantJoined in the configured schema version:
+// v1 {callId, userId}; v2 adds joinedAt and capacity (additive, same type).
+func (s *Service) joinedEvent(c *domain.Call, user string) (domain.Outgoing, error) {
+	var payload any = map[string]string{"callId": c.ID, "userId": user}
+	v := s.Cfg.ParticipantJoinedVersion
+	if v != 1 {
+		v = 2
+		payload = map[string]any{"callId": c.ID, "userId": user, "joinedAt": s.NowFn().UTC(), "capacity": c.Capacity}
+	}
+	e, err := domain.NewEnvelopeV("ParticipantJoined", c.ID, v, payload)
+	return domain.Outgoing{Dest: domain.DestTopic, Envelope: e}, err
+}
+
+// canJoin says whether user could join call id right now, and returns the call.
+func (s *Service) canJoin(ctx context.Context, id, user string) (*domain.Call, error) {
 	c, err := s.St.Get(ctx, id)
 	switch {
 	case err != nil:
-		return err
+		return nil, err
 	case c == nil || c.Status != domain.StatusActive:
-		return domain.ErrNotActive
+		return nil, domain.ErrNotActive
 	case c.Has(user):
-		return domain.ErrAlreadyIn
+		return nil, domain.ErrAlreadyIn
 	case c.Taken >= c.Capacity:
-		return domain.ErrRoomFull
+		return nil, domain.ErrRoomFull
 	}
-	return nil
+	return c, nil
 }
 
 // Leave frees the user's seat; the last one out ends the call.

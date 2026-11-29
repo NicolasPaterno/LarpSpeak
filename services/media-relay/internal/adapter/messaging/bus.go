@@ -26,7 +26,7 @@ func New(q *sqs.Client, log *slog.Logger) *Bus {
 }
 
 // Row is one pending outbox entry.
-type Row struct{ ID, Dest, Body string }
+type Row struct{ ID, Dest, Body, TraceParent string }
 
 // Outbox is the outbox table, as the relay loop needs it.
 type Outbox interface {
@@ -79,7 +79,7 @@ func (b *Bus) Consume(ctx context.Context, queue string, handle func(context.Con
 			continue
 		}
 		out, err := b.sqs.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
-			QueueUrl: &url, MaxNumberOfMessages: 10, WaitTimeSeconds: 10,
+			QueueUrl: &url, MaxNumberOfMessages: 10, WaitTimeSeconds: 10, MessageAttributeNames: []string{"All"},
 		})
 		if err != nil {
 			b.log.Warn("receive failed, retrying", "queue", queue, "err", err)
@@ -93,7 +93,9 @@ func (b *Bus) Consume(ctx context.Context, queue string, handle func(context.Con
 				b.log.Error("poison message left for DLQ", "queue", queue, "err", err)
 				continue
 			}
-			err = handle(ctx, e)
+			mctx, span := startConsumer(ctx, queue, m.MessageAttributes, e)
+			err = handle(mctx, e)
+			endSpan(span, err)
 			if errors.Is(err, domain.ErrDuplicate) {
 				b.log.Info("duplicate ignored", "messageId", e.MessageID, "correlationId", e.CorrelationID, "type", e.Type)
 			} else if err != nil {
@@ -120,7 +122,10 @@ func RelayOutbox(ctx context.Context, ob Outbox, b *Bus) {
 		}
 		for _, row := range rows {
 			id, dest, body := row.ID, row.Dest, row.Body
-			if err := b.publish(ctx, dest, body); err != nil {
+			pctx, span := startProducer(ctx, row)
+			err := b.publish(pctx, dest, body)
+			endSpan(span, err)
+			if err != nil {
 				b.log.Warn("outbox publish failed, will retry", "messageId", id, "dest", dest, "err", err)
 				bo.fail()
 				break
@@ -140,7 +145,7 @@ func (b *Bus) publish(ctx context.Context, queue, body string) error {
 	if err != nil {
 		return err
 	}
-	_, err = b.sqs.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: &url, MessageBody: &body})
+	_, err = b.sqs.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: &url, MessageBody: &body, MessageAttributes: sqsAttrs(ctx)})
 	return err
 }
 

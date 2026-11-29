@@ -74,6 +74,8 @@ Pontos que o diagrama fixa:
   - call-signaling → media-relay `POST /webrtc` (`CS/internal/adapter/relayhttp/client.go:23`);
   - media-relay → call-signaling `GET /auth/public-key`, na partida (`MR/internal/adapter/pubkey/pubkey.go`).
 - O audit-vault não chama nenhum serviço: só consome filas e responde à API de leitura.
+- Os três serviços enviam traces OpenTelemetry ao Jaeger (`:16686`), fora do diagrama: o Jaeger não participa do
+  fluxo e, fora do ar, não afeta nenhum serviço (D31).
 
 ### 1.2 Os três elementos exigidos no fluxo principal
 
@@ -95,7 +97,10 @@ falar**:
 | call-signaling | 1 | 8081→8080 | depende de `infra-init` concluído |
 | web | 1 | 8080→80, 8443→443 | HTTPS só se houver certificados em `web/certs` (`web/nginx/30-tls.sh`) |
 | media-relay | `${MEDIA_RELAY_REPLICAS:-2}` | nenhuma | no modo voz (`compose.voice.yml`) vira `media-relay` (UDP 40000, WebRTC 50000) + `media-relay-2` (40001, 50001), ambos com `RELAY_HOST` obrigatório |
-| audit-vault | `${AUDIT_VAULT_REPLICAS:-2}` | 8083-8084→8080 | uma porta por réplica; acima de 2 réplicas é preciso ampliar a faixa |
+| audit-vault | `${AUDIT_VAULT_REPLICAS:-2}` | 8083-8084→8080 | uma porta por réplica; o autoescalador amplia para 8083-8087 (`tools/autoscaler/ports.yml`) |
+| jaeger | 1 | 16686 | `jaegertracing/jaeger:2.23.0`; recebe OTLP/HTTP em `jaeger:4318` (D31) |
+| autoscaler | 0 (perfil `autoscale`) | — | `tools/autoscaler`; escala o audit-vault pela fila (D29). `make autoscale` |
+| infra-tf | 0 (perfil `iac`) | — | Terraform 1.17.2 com providers embutidos; estado no volume `tfstate` (D30) |
 
 Os serviços de aplicação herdam a âncora `x-after-init` (`docker-compose.yml:8-13`):
 - `stop_grace_period: 20s`;
@@ -141,14 +146,15 @@ Toda mensagem segue `contracts/envelope.schema.json`: `messageId` (uuid), `corre
 `version` (≥ 1), `occurredAt` (data-hora), `payload` (objeto), sem propriedades extras.
 
 - Os dois serviços Go criam o envelope com `uuid.New()` da biblioteca padrão, `version: 1` e `occurredAt` em UTC
-  (`domain/envelope.go:21-34` em CS e MR).
+  (`domain/envelope.go:21-34` em CS e MR). Só o `ParticipantJoined` sai com versão 2 por padrão (`NewEnvelopeV`, D27).
+- O contexto de trace (W3C `traceparent`) viaja nos atributos da mensagem SQS/SNS, nunca no envelope (D31).
 - **Go valida só o envelope** (`ParseEnvelope`, `domain/envelope.go:38-52`): JSON válido, `messageId`/`correlationId`/
   `type` não vazios, `version ≥ 1`, `occurredAt` presente, `payload` objeto. Não valida o payload contra os schemas.
 - **C# valida o envelope** em `Envelope.TryParse` (`AV/Envelope.cs:19-52`) e, para áudio, também o payload em
   `AudioChunk.TryParse`.
 - Envelope inválido = **mensagem venenosa**. Ela não é apagada e vai para a DLQ após 5 recebimentos.
 
-### 2.3 Catálogo de mensagens (`contracts/events/*.v1.schema.json`, 12 tipos)
+### 2.3 Catálogo de mensagens (`contracts/events/*.v1.schema.json`, 12 tipos, + `ParticipantJoined.v2`)
 
 | Tipo | Natureza | Canal | Produtor (código) | Consumidor e efeito (código) |
 |---|---|---|---|---|
@@ -169,6 +175,12 @@ Separação adotada: **comandos e respostas** entre dois serviços andam em fila
 `relay-results`). **Fatos** de interesse geral andam no tópico SNS com fan-out. `ParticipantTimedOut` vai só para
 `relay-results`, então o audit-vault não o recebe. A queda aparece na trilha como o `ParticipantLeft` que o
 call-signaling publica ao remover o participante.
+
+**Versionamento** (D27). Mudança aditiva = mesmo tipo, `version` + 1. Consumidores ignoram campos desconhecidos e
+nunca rejeitam versão maior. Mudança que quebra = publicação dupla ou tipo novo. `ParticipantJoined` v2
+(`ParticipantJoined.v2.schema.json`) acrescenta `joinedAt` e `capacity` e mantém `callId` e `userId`. O
+call-signaling publica a versão de `PARTICIPANT_JOINED_VERSION` (padrão 2; 1 = payload antigo). O media-relay não
+mudou e aplica as duas; o audit-vault lê `capacity` da v2.
 
 ---
 
@@ -203,6 +215,7 @@ Todas as tabelas têm só a chave de partição `pk` (string), cobrança `PAY_PE
 |---|---|---|
 | `audit-records` | `call#{callId}` | `events` (lista só de acréscimo), `callId`, `updatedAt` (ms). Cada evento: `messageId`, `type`, `version`, `occurredAt`, `receivedAt`, `payload` (JSON em texto), `sha256` (da mensagem bruta), `envelope` (mensagem bruta) |
 | `audit-processed` | `messageId` | `at`. Guarda os marcadores das duas filas |
+| `audit-call-view` | `call#{callId}` | modelo de leitura (CQRS, D28): `callId`, `status`, `participants`, `present`, `startedAt`, `endedAt`, `durationMs`, `reason`, `capacity`, `eventCount`, `updatedAt` |
 | S3 `larpspeak-audio` | `audio/{callId}/{userId}/{startMs:D13}-{messageId}.bin` | trecho cifrado (formato `LSA1`). Bucket com SSE AES256 padrão e acesso público bloqueado (`init.sh:43-56`; se o emulador não tiver a API, só um aviso) |
 
 ---
@@ -217,6 +230,9 @@ Todas as tabelas têm só a chave de partição `pk` (string), cobrança `PAY_PE
 | Segredos | Secrets Manager | A semente da chave JWT (`larpspeak/jwt-key`) e a chave AES do áudio (`larpspeak/audio-key`) nunca ficam no código nem em arquivos de ambiente; o código é o mesmo na AWS real | Variáveis de ambiente: o segredo vazaria em `docker inspect` e no compose |
 
 Os dois segredos têm 32 bytes aleatórios em base64, criados pelo `init.sh:57-63`.
+
+Os mesmos recursos podem ser criados do zero pelo Terraform (`infra/terraform`, D30). O caminho padrão continua sendo o
+`init.sh`.
 
 ---
 
@@ -693,7 +709,7 @@ ENDED e é publicado `CallEnded`. O media-relay libera a sessão (`call ended`) 
   failover redistribui, pelo critério de menos sessões.
 - **HTTP**: tem um único destino, o call-signaling, atrás do nginx. O nginx resolve o nome pelo DNS do Docker
   (`resolver 127.0.0.11 valid=5s`) para sobreviver a um contêiner recriado com outro IP.
-- **API do audit-vault**: cada réplica tem a própria porta (8083, 8084).
+- **API do audit-vault**: cada réplica tem a própria porta (8083 e 8084; réplicas do autoescalador usam 8085 a 8087).
 
 ---
 
@@ -720,7 +736,7 @@ segundo `ConsumerService` (decisão D25).
 
 ### 9.2 Configuração (`VaultConfig.cs`)
 
-- Obrigatórias: `CALL_EVENTS_QUEUE`, `AUDIT_TABLE`, `PROCESSED_TABLE`, `AUDIT_API_TOKEN`.
+- Obrigatórias: `CALL_EVENTS_QUEUE`, `AUDIT_TABLE`, `PROCESSED_TABLE`, `AUDIT_VIEW_TABLE`, `AUDIT_API_TOKEN`.
 - Com `AUDIO_CHUNKS_QUEUE` definida: também `AUDIO_BUCKET` e `AUDIO_KEY_SECRET`.
 - Opcionais: `AWS_ENDPOINT_URL`, `AWS_REGION` (`us-east-1`), `PORT` (8080).
 - Se faltar alguma, `Program.cs:12-19` escreve `audit-vault: missing environment variables: ...` no stderr e sai com
@@ -749,6 +765,11 @@ depois por `receivedAt`:
 | `ParticipantLeft` / `ParticipantTimedOut` | sai de `present` (`participants` nunca diminui) |
 | `CallEnded` | ENDED (a não ser que já esteja FAILED); esvazia `present`; `endedAt`, `reason`, `durationMs` |
 | `CallFailed` | FAILED sempre (mesmo depois de ENDED); esvazia `present`; `endedAt`, `reason` |
+
+**Projeção (CQRS, D28).** Depois de cada evento, `ProjectAsync` refaz o estado da trilha inteira e grava em
+`audit-call-view` com a condição `attribute_not_exists(pk) OR eventCount < :n`: uma projeção nunca é trocada por outra
+feita com menos eventos. A projeção roda também em `Duplicate`, então uma queda entre a gravação e a projeção se
+corrige na reentrega. Se a projeção falha, a mensagem não é apagada e volta.
 
 ### 9.4 Gravações
 
@@ -796,8 +817,8 @@ AAD = "{callId}\n{userId}\n{startMs}"   (não gravada; refeita a partir da chave
 
 | Rota | Resposta |
 |---|---|
-| `GET /audit/calls?limit=` | lista resumida (sem eventos), ordenada por `updatedAt` decrescente; `limit` de 1 a 200, padrão 50 (Scan paginado de `audit-records`) |
-| `GET /audit/calls/{callId}` | 200 com `status`, `participants`, `present`, início/fim, duração, motivo e eventos (`messageId`, `type`, `version`, `occurredAt`, `receivedAt`, `sha256`, `verified`, `payload`); 404 se não houver trilha |
+| `GET /audit/calls?limit=` | lista resumida (sem eventos, com `capacity` e `eventCount`), ordenada por `updatedAt` decrescente; `limit` de 1 a 200, padrão 50. Lê só o modelo de leitura (Scan paginado de `audit-call-view`, D28) |
+| `GET /audit/calls/{callId}` | lê o log de eventos (`audit-records`), que é a evidência com `sha256`: 200 com `status`, `participants`, `present`, início/fim, duração, motivo e eventos (`messageId`, `type`, `version`, `occurredAt`, `receivedAt`, `sha256`, `verified`, `payload`); 404 se não houver trilha |
 | `GET /audit/calls/{callId}/audio` | só com gravação ligada: faixas por participante (`chunks`, `bytes`, `startedAt`, `lastChunkAt` = início do último trecho, `url`); 400 id inválido; 404 sem gravação |
 | `GET /audit/calls/{callId}/audio/{userId}` | arquivo `audio/ogg` (`{callId}-{userId}.opus`); 400 id inválido; 404; **500 `recording failed authentication`** se qualquer trecho falhar no GCM. Áudio que falhou na autenticação nunca é servido |
 
@@ -1080,13 +1101,61 @@ Cada item: **o quê / por quê / alternativa**.
 - Por quê: o ambiente é recriado do zero com um comando, e o mesmo código roda na AWS real.
 - Alternativa: Terraform/CDK (mais ferramental) ou criação manual (proibida pelo enunciado).
 
+**D27. Versionamento de eventos: `ParticipantJoined` v2 convive com a v1** (decidida e aprovada em 2026-11-29).
+- O quê: a v2 acrescenta `joinedAt` e `capacity` ao mesmo tipo, com `version: 2`. O call-signaling publica a versão de
+  `PARTICIPANT_JOINED_VERSION` (padrão 2). Regra: mudança aditiva = mesmo tipo e versão + 1; consumidores ignoram
+  campos desconhecidos e nunca rejeitam versão maior; mudança que quebra = publicação dupla ou tipo novo.
+- Por quê: o media-relay continua igual (leitor tolerante) e processa as duas versões; produtor e consumidores
+  atualizam em momentos diferentes sem mensagem perdida nem DLQ.
+- Alternativa: tipo novo `ParticipantJoinedV2` (todo consumidor precisa assinar o tipo novo) ou mudar o envelope
+  (proibido: `additionalProperties: false`).
+
+**D28. CQRS no audit-vault: log de eventos + modelo de leitura `audit-call-view`** (decidida e aprovada em 2026-11-29).
+- O quê: o modelo de escrita é o log `audit-records`. Depois de cada evento, o audit-vault refaz o estado da trilha
+  inteira e grava o resumo em `audit-call-view` (`AUDIT_VIEW_TABLE`), com a guarda
+  `attribute_not_exists(pk) OR eventCount < :n`. Projeta também em `Duplicate`; falha na projeção = reentrega.
+  `GET /audit/calls` lê só a view; `GET /audit/calls/{id}` continua no log, que guarda a evidência com `sha256`.
+- Por quê: a listagem deixa de remontar todas as trilhas a cada leitura. Refazer a trilha inteira torna a projeção
+  idempotente: reentregar o mesmo evento grava o mesmo item.
+- Alternativa: projeção incremental (exige ordem e deduplicação próprias) ou DynamoDB Streams (não verificado no
+  MiniStack).
+
+**D29. Autoescalador do audit-vault pela profundidade da fila** (decidida e aprovada em 2026-11-29).
+- O quê: laço bash (`tools/autoscaler/scale.sh`, imagem `docker:cli` com aws-cli, perfil `autoscale`). A cada 5 s,
+  soma visíveis + em voo de `audit-vault-call-events` e `audio-chunks`; réplicas = `clamp(ceil(fila/50), 2, 5)`. Sobe na
+  hora e desce depois de 60 s de cooldown, com `docker compose up --no-deps --no-recreate --scale audit-vault=N`. Monta
+  `/var/run/docker.sock`.
+- Por quê: o enunciado pede escala pelo tamanho da fila, e o compose já dá réplicas concorrentes idempotentes (R4).
+  O socket do Docker equivale a root no host; por isso o autoescalador fica atrás de perfil e serve só à demo local.
+- Alternativa: ECS + Application Auto Scaling (não verificado no MiniStack; tiraria os serviços do compose).
+
+**D30. Terraform como caminho paralelo ao `init.sh`** (decidida e aprovada em 2026-11-29).
+- O quê: `infra/terraform` recria do zero todos os recursos do MiniStack (35 recursos). A imagem
+  `hashicorp/terraform:1.17.2` embute os providers aws 6.74.0 e random 3.9.1 no build, então o `apply` roda offline.
+  Serviço `infra-tf` (perfil `iac`), estado no volume `tfstate`. O `infra-init` (`init.sh`) continua o padrão.
+- Por quê: demonstra IaC sem trocar o caminho rápido, offline e já validado pelo QA. Depois do `apply`, o `init.sh`
+  não muda nada e um segundo `apply` diz "No changes": os dois caminhos chegam ao mesmo inventário.
+- Alternativa: trocar o `init.sh` pelo Terraform (subida mais lenta, arriscaria F1–F8 já provados). Os segredos ficam no
+  `tfstate`; aceitável para o emulador, porque o volume é local e `down -v` o apaga.
+
+**D31. Tracing distribuído com OpenTelemetry e Jaeger** (decidida e aprovada em 2026-11-29).
+- O quê: Go com otel v1.47.0 + otelhttp v0.72.0 (só nos adaptadores e no `main.go`); .NET com OpenTelemetry 1.21.0. O
+  `traceparent` W3C viaja nos atributos das mensagens SQS/SNS e fica na linha do outbox, então sobrevive ao outbox; os
+  consumidores o extraem. Exportação OTLP/HTTP para `jaegertracing/jaeger:2.23.0` (`OTEL_EXPORTER_OTLP_ENDPOINT=
+  http://jaeger:4318`). Sem essa variável, o tracing fica desligado; Jaeger fora do ar não quebra nenhum serviço.
+- Por quê: uma criação de chamada vira um trace com 8 spans nos 3 serviços, sem mudar o envelope nem os contratos. O
+  .NET precisa de `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` (o padrão é gRPC na 4317) e, na prática, ignorava
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`; por isso todos usam `OTEL_EXPORTER_OTLP_ENDPOINT`.
+- Alternativa: `traceparent` dentro do envelope (exigiria mudar o schema) ou correlação só pelo `correlationId` nos
+  logs (sem tempos nem relação pai e filho entre spans).
+
 ---
 
 ## 14. Limitações conhecidas
 
 Escala e implantação:
 - O call-signaling roda com 1 réplica porque o hub SSE fica em memória (D15).
-- A faixa de portas `8083-8084` do audit-vault só comporta 2 réplicas.
+- A faixa de portas `8083-8084` do audit-vault comporta 2 réplicas; o autoescalador usa `8083-8087` (até 5). Uma faixa maior que o número de réplicas faria o Docker sortear as portas, e os scripts dependem da 8083.
 - O MiniStack guarda tudo em memória: `docker compose down` apaga tabelas, gravações e chaves.
 
 Failover:
